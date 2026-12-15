@@ -11,8 +11,8 @@ FastAPI, PostgreSQL 16, psycopg 3, plain SQL.
 docker compose up --build
 ```
 
-The API is on http://localhost:8000 (interactive docs at `/docs`). Postgres is also published on
-`127.0.0.1:5433` for running the tests locally. `docker compose down -v` deletes the data.
+The API is on http://localhost:8000 (interactive docs at `/docs`). `docker compose down -v` deletes
+the data.
 
 ## Test
 
@@ -20,10 +20,13 @@ The API is on http://localhost:8000 (interactive docs at `/docs`). Postgres is a
 docker compose run --rm tests
 ```
 
-This runs the suite in a container against the compose Postgres. Each test creates and drops its
-own Postgres schema, so it never touches the service's tables and can run while the API is up.
+74 tests run against a real Postgres, each in its own schema, so they can run while the API is up.
+They cover redeliveries (including concurrent copies), all 24 arrival orders of a call's four events,
+clock skew, `completed` vs `failed`, 120 shuffled deliveries released at once from 16 threads, a
+failure mid-transaction, the database being unavailable, and every validation rule. Replacing the
+ordering `WHERE` (see below) with `WHERE TRUE` makes 30 of them fail, so they really guard the rule.
 
-To run the tests on your machine instead (Python 3.12):
+To run them on your machine instead (Python 3.12), against the compose Postgres on `127.0.0.1:5433`:
 
 ```sh
 docker compose up -d db
@@ -50,42 +53,47 @@ curl -X POST localhost:8000/webhooks/call-status -H 'content-type: application/j
 
 curl localhost:8000/calls/call_xyz
 # {"call_id":"call_xyz","status":"completed","status_at":"2024-01-15T10:30:00Z","status_event_id":"evt_3",
-#  "is_terminal":true,"terminal_conflict":false,"updated_at":"..."}
+#  "metadata":{"duration_s":42},"is_terminal":true,"terminal_conflict":false,"updated_at":"..."}
 
 curl localhost:8000/call-events/call_xyz
-# both events, in the order they happened, each with the time we received it
+# both events, ordered by the provider's timestamp, each with the time we received it
 ```
 
 ## API
 
 | Endpoint | Responses |
 |---|---|
-| `POST /webhooks/call-status` | **200** `{"event_id", "call_id", "result"}`, where `result` is `applied` (now the call's state), `stale` (stored, but the call was already further along) or `duplicate` (already stored; nothing changed). **409** the `event_id` was already received with a different payload. **422** invalid or unstorable payload. **503** database unavailable. |
-| `GET /calls/{call_id}` | **200** `{call_id, status, status_at, status_event_id, is_terminal, terminal_conflict, updated_at}`. **404** unknown call. |
-| `GET /call-events/{call_id}` | **200** every distinct event for the call, in the order they happened. **404** unknown call. |
+| `POST /webhooks/call-status` | **200** `{"event_id", "call_id", "result"}`, where `result` is `applied` (now the call's state), `stale` (stored, but the call was already further along) or `duplicate` (already stored; nothing changed). **409** the `event_id` was already received for a different call, status or time. **422** invalid or unstorable payload. **503** database unavailable. |
+| `GET /calls/{call_id}` | **200** `{call_id, status, status_at, status_event_id, metadata, is_terminal, terminal_conflict, updated_at}`. **404** unknown call. |
+| `GET /call-events/{call_id}` | **200** every distinct event for the call, ordered by the provider's timestamp. **404** unknown call. |
 | `GET /health` | **200** when the database is reachable, **503** otherwise. |
 
-`status_at` is the provider's timestamp of the event that set the status. All times are returned in
-UTC. Call IDs may contain `/` (state and event history live under separate `/calls/` and
-`/call-events/` prefixes so slash-containing IDs such as `foo/events` never collide).
+`status_at`, `status_event_id` and `metadata` describe the event that set the status. Times are
+returned in UTC. Call IDs may contain `/`, which is why state and history live under separate
+prefixes.
+
+Invalid payloads get 422 and are never stored: missing fields; IDs that are empty, over 255
+characters or contain NUL; a status outside the five; a timestamp without a timezone, which can't be
+compared safely; and metadata that isn't a JSON object or holds NaN, Infinity or NUL, which Postgres
+can't store. `metadata` may be omitted or `null`, and unknown top-level fields are ignored, so a
+provider adding a field doesn't break ingestion.
 
 ## How I handle duplicates
 
-`event_id` is the primary key of `call_events`. Each event is stored with
-`INSERT … ON CONFLICT (event_id) DO NOTHING RETURNING event_id`. Postgres decides what a duplicate is,
-not application code:
+`event_id` is the primary key of `call_events`, and each event is stored with
+`INSERT … ON CONFLICT (event_id) DO NOTHING RETURNING event_id`. Postgres decides what a duplicate
+is, not application code, so two copies arriving at the same moment are safe: the second insert
+waits for the first to commit, then sees the conflict.
 
 - **A redelivery returns `200 duplicate` and changes nothing.** An error status would only make the
   provider retry again.
-- **Concurrent copies are safe.** When two copies of an event arrive at the same moment, the second
-  insert waits for the first to commit, then finds the conflict. There is no check-then-insert race.
-- **The comparison is semantic.** A redelivery counts as a duplicate when it says the same thing. The
-  timestamp is compared as an instant and the metadata as `jsonb`, so `10:30:05Z` and
-  `16:00:05+05:30`, or the same metadata with its keys in another order, still match.
-- **Reusing an `event_id` for different data returns 409, and the first event is kept.** This covers
-  another status, another time or another call. An `event_id` names one fact: overwriting it would
-  let a buggy or forged delivery rewrite history, and acknowledging it with a 2xx would hide the
-  problem. The conflict is also logged.
+- **A duplicate reports the same fact: the same call, status and time.** The time is compared as an
+  instant, so `10:30:05Z` and `16:00:05+05:30` match. Metadata doesn't decide the state and may
+  change between deliveries (a retry counter, say), so a redelivery that differs only in metadata is
+  still a duplicate: the first copy is kept and the difference is logged.
+- **An `event_id` reused for a different call, status or time returns 409, and the first event is
+  kept.** An `event_id` names one fact. Overwriting it would let a buggy or forged delivery rewrite
+  history, and acknowledging it with a 2xx would hide the problem. The conflict is also logged.
 
 ## How I handle ordering
 
@@ -103,19 +111,19 @@ Each status has a rank in the call lifecycle:
 - **Rank decides first.** A call only moves forward, while provider clocks can disagree. A late
   `in-progress` can never reopen a `completed` call, even if it was stamped a few seconds *after*
   `completed`.
-- **The timestamp only breaks ties within a rank.** In practice that means `completed` against
-  `failed`, and the later one wins. Such a call is flagged `terminal_conflict: true`, because
-  contradictory final events point at a provider problem.
-- **`event_id` breaks exact ties.** When two events share a rank and timestamp, the larger
-  `event_id` wins. Because every event has a different key, the order is total, so the same set of
-  events gives the same state in any arrival order. IDs are compared with `COLLATE "C"`, byte by
-  byte, so the result doesn't depend on the database's locale.
+- **The timestamp decides only within a rank,** where the lifecycle can't. In practice that means
+  `completed` against `failed`: the later report wins, and the call is flagged
+  `terminal_conflict: true`, because contradictory final events point at a provider problem.
+- **`event_id` breaks exact ties,** so the order is total and the same events give the same state in
+  any arrival order. IDs are compared with `COLLATE "C"`, byte by byte, so the result doesn't depend
+  on the database's locale.
 - **Late events are kept.** They are stored, reported as `stale`, and listed in `/call-events/{id}`.
 
-## Concurrency and failure handling
+## Concurrency and failures
 
-**No decision is made by reading a value into Python and writing it back.** The state is updated
-with one statement:
+**No decision is made by reading a value into Python and writing it back.** Each call has one row in
+`calls` that points at its winning event in the append-only `call_events` log, and that row is
+updated with one statement:
 
 ```sql
 INSERT INTO calls (...) VALUES (...)
@@ -124,77 +132,36 @@ WHERE (EXCLUDED.status_rank, EXCLUDED.status_at, EXCLUDED.status_event_id COLLAT
     > (calls.status_rank, calls.status_at, calls.status_event_id COLLATE "C")
 ```
 
-`ON CONFLICT` locks the call's row, and Postgres checks the `WHERE` against the latest committed
-version of it. Concurrent events for one call therefore can't overwrite each other. Two "first"
-events for a new call can't both insert it either: one inserts and the other takes the update path.
+`ON CONFLICT` locks the call's row, and Postgres checks the `WHERE` against its latest committed
+version. Concurrent events for one call therefore can't overwrite each other, and two "first" events
+can't both insert it. Computing the state on every read from `call_events` would also be correct;
+the `calls` row makes the state a primary-key lookup instead of a sort over the call's events.
 
 **Storing the event and updating the call happen in one transaction**, and the response is sent
 only after it commits. If the update failed after the event had been stored on its own, the
 provider's retry would look like a duplicate and the call would never be updated.
 
-Failures map to status codes that tell the provider what to do:
-
 | Situation | Response | Why |
 |---|---|---|
-| Invalid payload, or a value Postgres can't store (e.g. NaN, a NUL character) | 422 | A retry can't succeed |
-| `event_id` reused for different data | 409 | See duplicates above |
-| Database down or unreachable | 503 | Nothing was stored, so the provider should retry |
-| Anything unexpected | 500 | The provider retries, and duplicate handling makes retries safe |
+| Invalid payload, or a value Postgres can't store | 422 | A retry can't succeed |
+| `event_id` reused for a different call, status or time | 409 | See duplicates above |
+| Database down | 503 | Nothing was stored, so the provider should retry |
+| Anything unexpected | 500 | The provider retries, and duplicates are safe |
 
-The connection pool checks connections before use and reconnects quickly, so the first request
-after a Postgres restart succeeds. If Postgres is down, requests fail with 503 after at most 5
-seconds instead of hanging. The app keeps no state of its own, so several instances can run side
-by side. Creating the schema at startup is guarded by an advisory lock.
-
-## Data model
-
-- **`call_events`.** Every distinct event's validated fields (`event_id`, `call_id`, `status`,
-  `occurred_at`, `metadata`) plus `received_at`. It is append-only and is the source of truth:
-  `calls` could be rebuilt from it.
-- **`calls`.** One row per call, pointing at the winning event (with a foreign key). It copies that
-  event's rank and timestamp so the `UPSERT` comparison above needs no join. Reads do a primary-key
-  lookup on `calls` plus an indexed `EXISTS` check on `call_events` to compute `terminal_conflict`.
-
-## Input validation
-
-- `event_id` and `call_id` must be 1 to 255 characters (the same limit as the table) with no NUL.
-  Other characters are allowed, since provider IDs often contain `+ / = @`.
-- `status` must be one of the five statuses.
-- `timestamp` must include a timezone: without one, two timestamps can't be compared safely.
-- `metadata` is an optional JSON object; `null` is treated as `{}`. NaN and Infinity are rejected,
-  since they aren't valid JSON and Postgres can't store them.
-- Unknown top-level fields are ignored, so a provider adding a field doesn't break ingestion.
-
-## Tests
-
-73 tests run against a real Postgres. They cover:
-
-- **Duplicates.** Redelivery; the same instant in another offset; reordered metadata; an `event_id`
-  reused with a single changed field (`status`, `timestamp`, `metadata`, or `call_id`).
-- **Ordering.** All 24 arrival orders of a call's four events; clock skew in both arrival orders;
-  late lower statuses; multiple events of the same status at different timestamps; `completed` vs
-  `failed` with different timestamps (against opposing `event_id` order) and with the same
-  timestamp, each in both orders.
-- **Concurrency.**
-  - 120 shuffled deliveries (10 calls × 4 events × 3 copies) released at once from 16 threads.
-  - 20 rounds of `completed` racing 30 earlier events on one call.
-- **Atomicity and outages.** A forced failure of the state update rolls back the event insert so a
-  retry applies cleanly; pool exhaustion returns `503` on `/webhooks/call-status` and `/health` and
-  recovers on retry; failed startup schema setup closes the opened pool.
-- **Input and routing.** Every `422` rejection above, unusual accepted inputs, and slash-containing
-  `call_id`s (including IDs ending in `/events`).
-
-As a check that the tests really guard the ordering rule, replacing the `WHERE` condition above
-with `WHERE TRUE` (last write wins) causes 29 of the 73 tests to fail (every ordering and
-concurrency test whose final delivery isn't already the winning event).
+If Postgres is stopped, requests get a 503 after about 5 seconds instead of hanging. The pool checks
+connections before use and reconnects, so once Postgres accepts connections again, the next request
+succeeds without restarting the app. The app keeps no state of its own, so several instances can run
+side by side; creating the schema at startup is guarded by an advisory lock.
 
 ## Known gaps
 
 - **No webhook signature verification.** Anyone who can reach the endpoint can post events.
 - **Unknown statuses are rejected with 422.** Real providers also send statuses such as `busy` or
   `no-answer`, which the provider would keep retrying. They need an agreed mapping to the lifecycle.
-- **`completed` vs `failed` is settled by timestamp.** It is flagged in the API, but nothing alerts on
-  it.
+- **`completed` vs `failed` is settled by timestamp.** It is flagged in the API, but nothing alerts
+  on it.
+- **No query timeouts.** A stopped database gives a 503 within about 5 seconds, but one that accepts
+  connections and then stops answering holds requests until it recovers.
 - **The schema is a SQL file applied at startup,** not versioned migrations.
 - **`call_events` is never pruned or partitioned,** and the read endpoints have no authentication or
   pagination.
@@ -202,9 +169,9 @@ concurrency test whose final delivery isn't already the winning event).
 ## One thing I'd do differently with more time
 
 **Verify the provider's webhook signature (an HMAC over the raw body, plus a timestamp to stop
-replays) before accepting any event.** Final states are sticky by design: the rule that protects a
-`completed` call from late events also means a single forged `completed` would close a live call
-permanently. That makes authenticity the most important gap between this service and production.
+replays) before accepting any event.** The rule that stops a late event from reopening a finished
+call also means a single forged `completed` would close a live call for good. That makes
+authenticity the most important gap between this service and production.
 
 ## How AI was used
 
@@ -214,6 +181,6 @@ can explain each decision above.
 
 ## Time spent
 
-About 4 hours total across design, prototyping, review, verification, and this write-up (the core
-service was committed in focused logical slices once the design settled, followed by review and
-mutation-test hardening). The gaps above are written down instead of built.
+About 4 hours total across design, prototyping, review, verification and this write-up. I committed
+the work in logical slices once the design had settled, so the commit times sit close together and
+don't show how long each part took. The gaps above are written down instead of built.

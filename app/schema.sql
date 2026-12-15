@@ -7,7 +7,7 @@ CREATE TABLE IF NOT EXISTS call_events (
                 CHECK (status IN ('initiated', 'ringing', 'in-progress', 'completed', 'failed')),
     occurred_at TIMESTAMPTZ NOT NULL,                        -- the provider's timestamp
     metadata    JSONB NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(metadata) = 'object'),
-    received_at TIMESTAMPTZ NOT NULL DEFAULT now()           -- our clock; never used for ordering
+    received_at TIMESTAMPTZ NOT NULL DEFAULT now()           -- our clock; never decides state
 );
 
 CREATE INDEX IF NOT EXISTS call_events_call_id_idx ON call_events (call_id, occurred_at);
