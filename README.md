@@ -25,9 +25,10 @@ docker compose run --rm tests
 74 tests run against a real Postgres, each in its own schema, so they can run while the API is up.
 They cover redeliveries (including concurrent copies), all 24 arrival orders of a call's four events,
 clock skew, `completed` vs `failed`, 120 shuffled deliveries released at once from 16 threads, a
-failure mid-transaction, the database being unavailable, and every validation rule. Replacing the
-ordering `WHERE` (see below) with `WHERE TRUE` makes 30 of them fail, so they really guard the rule. GitHub Actions runs the same command, then
-starts the service and checks `/health`, on every push to `main` and every pull request.
+failure mid-transaction, an exhausted connection pool, and every validation rule. Replacing the
+ordering `WHERE` (see below) with `WHERE TRUE` makes 30 of them fail, so they really guard the rule.
+GitHub Actions runs the same command, then starts the service and checks `/health`, on every push to
+`main` and every pull request.
 
 To run them on your machine instead (Python 3.12), against the compose Postgres on `127.0.0.1:5433`:
 
@@ -75,11 +76,10 @@ curl localhost:8000/call-events/call_xyz
 returned in UTC. Call IDs may contain `/`, which is why state and history live under separate
 prefixes.
 
-Invalid payloads get 422 and are never stored: missing fields; IDs that are empty, over 255
-characters or contain NUL; a status outside the five; a timestamp without a timezone, which can't be
-compared safely; and metadata that isn't a JSON object or holds NaN, Infinity or NUL, which Postgres
-can't store. `metadata` may be omitted or `null`, and unknown top-level fields are ignored, so a
-provider adding a field doesn't break ingestion.
+Invalid payloads get 422 and are never stored. That includes a timestamp without a timezone, which
+can't be compared safely, and values Postgres can't store, such as NaN or a NUL character.
+`metadata` is optional, and unknown top-level fields are ignored, so a provider adding a field
+doesn't break ingestion.
 
 ## How I handle duplicates
 
@@ -88,8 +88,8 @@ provider adding a field doesn't break ingestion.
 is, not application code, so two copies arriving at the same moment are safe: the second insert
 waits for the first to commit, then sees the conflict.
 
-- **A redelivery returns `200 duplicate` and changes nothing.** An error status would only make the
-  provider retry again.
+- **A redelivery returns `200 duplicate` and changes nothing.** The event is already stored, so from
+  the provider's side the delivery succeeded and it can stop.
 - **A duplicate reports the same fact: the same call, status and time.** The time is compared as an
   instant, so `10:30:05Z` and `16:00:05+05:30` match. Metadata doesn't decide the state and may
   change between deliveries (a retry counter, say), so a redelivery that differs only in metadata is
@@ -144,12 +144,11 @@ the `calls` row makes the state a primary-key lookup instead of a sort over the 
 only after it commits. If the update failed after the event had been stored on its own, the
 provider's retry would look like a duplicate and the call would never be updated.
 
-| Situation | Response | Why |
-|---|---|---|
-| Invalid payload, or a value Postgres can't store | 422 | A retry can't succeed |
-| `event_id` reused for a different call, status or time | 409 | See duplicates above |
-| Database down | 503 | Nothing was stored, so the provider should retry |
-| Anything unexpected | 500 | The provider retries, and duplicates are safe |
+Status codes tell the provider what to do. A 2xx means the event is stored, now or earlier, so it can
+stop. A 409 or 422 means this delivery can never be stored as sent, so a retry can't help. A 503
+means nothing was stored and it should retry, as it should after any unexpected 500; duplicate
+handling makes retries safe. This assumes the provider treats 4xx as final. One that retries every
+non-2xx would resend a 409 or 422 until it gives up, and each attempt would show up in the logs.
 
 If Postgres is stopped, requests get a 503 after about 5 seconds instead of hanging. The pool checks
 connections before use and reconnects, so once Postgres accepts connections again, the next request
@@ -160,9 +159,13 @@ side by side; creating the schema at startup is guarded by an advisory lock.
 
 - **No webhook signature verification.** Anyone who can reach the endpoint can post events.
 - **Unknown statuses are rejected with 422.** Real providers also send statuses such as `busy` or
-  `no-answer`, which the provider would keep retrying. They need an agreed mapping to the lifecycle.
-- **`completed` vs `failed` is settled by timestamp.** It is flagged in the API, but nothing alerts
-  on it.
+  `no-answer`, so such a call stays at its last known status. They need an agreed mapping to the
+  lifecycle.
+- **A final status can still switch between `completed` and `failed`.** `is_terminal` stays true, but
+  a contradictory final event that wins the ordering rule replaces the status. The call is flagged
+  `terminal_conflict`, but nothing alerts on it.
+- **Metadata is first copy wins.** A redelivery that carries richer metadata (a final duration, say)
+  is logged, not merged into the stored event.
 - **No query timeouts.** A stopped database gives a 503 within about 5 seconds, but one that accepts
   connections and then stops answering holds requests until it recovers.
 - **The schema is a SQL file applied at startup,** not versioned migrations.
@@ -184,6 +187,5 @@ can explain each decision above.
 
 ## Time spent
 
-About 4 hours total across design, prototyping, review, verification and this write-up. I committed
-the work in logical slices once the design had settled, so the commit times sit close together and
-don't show how long each part took. The gaps above are written down instead of built.
+About 4 hours total across design, prototyping, review, verification and this write-up. The gaps
+above are written down instead of built.
