@@ -1,5 +1,6 @@
 """Request and response models."""
 
+from datetime import datetime
 from enum import StrEnum
 from typing import Literal
 
@@ -40,3 +41,23 @@ class WebhookAck(BaseModel):
     event_id: str
     call_id: str
     result: Outcome
+
+
+class CallState(BaseModel):
+    call_id: str
+    status: Status
+    status_at: datetime  # the provider's timestamp of the event that set the status
+    status_event_id: str
+    is_terminal: bool
+    # True when the call has both a completed and a failed event. The state still follows the
+    # ordering rule, but contradictory final events point at a provider problem worth a look.
+    terminal_conflict: bool
+    updated_at: datetime
+
+
+class CallEvent(BaseModel):
+    event_id: str
+    status: Status
+    timestamp: datetime  # the provider's clock
+    received_at: datetime  # our clock
+    metadata: dict[str, JsonValue]

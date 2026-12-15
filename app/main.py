@@ -9,7 +9,7 @@ from psycopg_pool import ConnectionPool
 
 from app import service
 from app.db import apply_schema, make_pool
-from app.models import Outcome, WebhookAck, WebhookEvent
+from app.models import CallEvent, CallState, Outcome, WebhookAck, WebhookEvent
 
 router = APIRouter()
 
@@ -37,6 +37,26 @@ def receive_call_status(event: WebhookEvent, pool: Pool) -> WebhookAck:
             409, "event_id was already received with a different payload; the first one is kept"
         )
     return WebhookAck(event_id=event.event_id, call_id=event.call_id, result=outcome)
+
+
+# {call_id:path} lets call IDs that contain "/" be read back. The /events route is declared
+# first, because the plain route would otherwise match ".../events" as part of the call ID.
+@router.get("/calls/{call_id:path}/events", responses={404: {"description": "Unknown call"}})
+def read_call_events(call_id: str, pool: Pool) -> list[CallEvent]:
+    """Every distinct event received for the call, in the order they happened."""
+    events = service.get_events(pool, call_id)
+    if not events:
+        raise HTTPException(404, "call not found")
+    return events
+
+
+@router.get("/calls/{call_id:path}", responses={404: {"description": "Unknown call"}})
+def read_call(call_id: str, pool: Pool) -> CallState:
+    """The call's current state."""
+    call = service.get_call(pool, call_id)
+    if call is None:
+        raise HTTPException(404, "call not found")
+    return call
 
 
 @router.get("/health")

@@ -5,11 +5,13 @@ statement, never by reading a value into Python and writing it back.
 """
 
 import logging
+from datetime import UTC
 
+from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
-from app.models import STATUS_RANK, Outcome, WebhookEvent
+from app.models import FINAL_RANK, STATUS_RANK, CallEvent, CallState, Outcome, WebhookEvent
 
 log = logging.getLogger(__name__)
 
@@ -59,6 +61,22 @@ UPSERT_CALL = """
     RETURNING call_id
 """
 
+SELECT_CALL = """
+    SELECT call_id, status, status_rank, status_at, status_event_id, updated_at,
+           EXISTS (SELECT 1 FROM call_events e WHERE e.call_id = c.call_id AND e.status = 'completed')
+       AND EXISTS (SELECT 1 FROM call_events e WHERE e.call_id = c.call_id AND e.status = 'failed')
+           AS terminal_conflict
+    FROM calls c
+    WHERE call_id = %s
+"""
+
+SELECT_EVENTS = """
+    SELECT event_id, status, occurred_at, received_at, metadata
+    FROM call_events
+    WHERE call_id = %s
+    ORDER BY occurred_at, received_at, event_id
+"""
+
 
 def ingest(pool: ConnectionPool, event: WebhookEvent) -> Outcome:
     """Store one event and advance its call's state, in one transaction.
@@ -89,3 +107,35 @@ def ingest(pool: ConnectionPool, event: WebhookEvent) -> Outcome:
             return Outcome.CONFLICT
         applied = conn.execute(UPSERT_CALL, params).fetchone() is not None
     return Outcome.APPLIED if applied else Outcome.STALE
+
+
+def get_call(pool: ConnectionPool, call_id: str) -> CallState | None:
+    with pool.connection() as conn:
+        row = conn.cursor(row_factory=dict_row).execute(SELECT_CALL, (call_id,)).fetchone()
+    if row is None:
+        return None
+    return CallState(
+        call_id=row["call_id"],
+        status=row["status"],
+        status_at=row["status_at"].astimezone(UTC),
+        status_event_id=row["status_event_id"],
+        is_terminal=row["status_rank"] == FINAL_RANK,
+        terminal_conflict=row["terminal_conflict"],
+        updated_at=row["updated_at"].astimezone(UTC),
+    )
+
+
+def get_events(pool: ConnectionPool, call_id: str) -> list[CallEvent]:
+    """Every distinct event received for the call, in the order they happened."""
+    with pool.connection() as conn:
+        rows = conn.cursor(row_factory=dict_row).execute(SELECT_EVENTS, (call_id,)).fetchall()
+    return [
+        CallEvent(
+            event_id=r["event_id"],
+            status=r["status"],
+            timestamp=r["occurred_at"].astimezone(UTC),
+            received_at=r["received_at"].astimezone(UTC),
+            metadata=r["metadata"],
+        )
+        for r in rows
+    ]
