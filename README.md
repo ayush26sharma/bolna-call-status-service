@@ -52,7 +52,7 @@ curl localhost:8000/calls/call_xyz
 # {"call_id":"call_xyz","status":"completed","status_at":"2024-01-15T10:30:00Z","status_event_id":"evt_3",
 #  "is_terminal":true,"terminal_conflict":false,"updated_at":"..."}
 
-curl localhost:8000/calls/call_xyz/events
+curl localhost:8000/call-events/call_xyz
 # both events, in the order they happened, each with the time we received it
 ```
 
@@ -62,11 +62,12 @@ curl localhost:8000/calls/call_xyz/events
 |---|---|
 | `POST /webhooks/call-status` | **200** `{"event_id", "call_id", "result"}`, where `result` is `applied` (now the call's state), `stale` (stored, but the call was already further along) or `duplicate` (already stored; nothing changed). **409** the `event_id` was already received with a different payload. **422** invalid or unstorable payload. **503** database unavailable. |
 | `GET /calls/{call_id}` | **200** `{call_id, status, status_at, status_event_id, is_terminal, terminal_conflict, updated_at}`. **404** unknown call. |
-| `GET /calls/{call_id}/events` | **200** every distinct event for the call, in the order they happened. **404** unknown call. |
+| `GET /call-events/{call_id}` | **200** every distinct event for the call, in the order they happened. **404** unknown call. |
 | `GET /health` | **200** when the database is reachable, **503** otherwise. |
 
 `status_at` is the provider's timestamp of the event that set the status. All times are returned in
-UTC. Call IDs may contain `/`.
+UTC. Call IDs may contain `/` (state and event history live under separate `/calls/` and
+`/call-events/` prefixes so slash-containing IDs such as `foo/events` never collide).
 
 ## How I handle duplicates
 
@@ -109,7 +110,7 @@ Each status has a rank in the call lifecycle:
   `event_id` wins. Because every event has a different key, the order is total, so the same set of
   events gives the same state in any arrival order. IDs are compared with `COLLATE "C"`, byte by
   byte, so the result doesn't depend on the database's locale.
-- **Late events are kept.** They are stored, reported as `stale`, and listed in `/calls/{id}/events`.
+- **Late events are kept.** They are stored, reported as `stale`, and listed in `/call-events/{id}`.
 
 ## Concurrency and failure handling
 
@@ -147,10 +148,12 @@ by side. Creating the schema at startup is guarded by an advisory lock.
 
 ## Data model
 
-- **`call_events`.** Every distinct event, exactly as received, with `received_at`. It is
-  append-only and is the source of truth: `calls` could be rebuilt from it.
+- **`call_events`.** Every distinct event's validated fields (`event_id`, `call_id`, `status`,
+  `occurred_at`, `metadata`) plus `received_at`. It is append-only and is the source of truth:
+  `calls` could be rebuilt from it.
 - **`calls`.** One row per call, pointing at the winning event (with a foreign key). It copies that
-  event's rank and timestamp so the comparison above needs no join. Reads are a primary-key lookup.
+  event's rank and timestamp so the `UPSERT` comparison above needs no join. Reads do a primary-key
+  lookup on `calls` plus an indexed `EXISTS` check on `call_events` to compute `terminal_conflict`.
 
 ## Input validation
 
@@ -164,22 +167,26 @@ by side. Creating the schema at startup is guarded by an advisory lock.
 
 ## Tests
 
-66 tests run against a real Postgres. They cover:
+73 tests run against a real Postgres. They cover:
 
 - **Duplicates.** Redelivery; the same instant in another offset; reordered metadata; an `event_id`
-  reused with a different payload or for another call.
+  reused with a single changed field (`status`, `timestamp`, `metadata`, or `call_id`).
 - **Ordering.** All 24 arrival orders of a call's four events; clock skew in both arrival orders;
-  late lower statuses; `completed` vs `failed` with different timestamps and with the same
+  late lower statuses; multiple events of the same status at different timestamps; `completed` vs
+  `failed` with different timestamps (against opposing `event_id` order) and with the same
   timestamp, each in both orders.
 - **Concurrency.**
   - 120 shuffled deliveries (10 calls × 4 events × 3 copies) released at once from 16 threads.
   - 20 rounds of `completed` racing 30 earlier events on one call.
-- **Atomicity.** A forced failure of the state update rolls back the event insert, and the retry is
-  then applied.
-- **Input.** Every rejection above, and the edge cases that must be accepted.
+- **Atomicity and outages.** A forced failure of the state update rolls back the event insert so a
+  retry applies cleanly; pool exhaustion returns `503` on `/webhooks/call-status` and `/health` and
+  recovers on retry; failed startup schema setup closes the opened pool.
+- **Input and routing.** Every `422` rejection above, unusual accepted inputs, and slash-containing
+  `call_id`s (including IDs ending in `/events`).
 
-As a check that the tests really guard the ordering rule, I replaced the `WHERE` condition above
-with `WHERE TRUE` (last write wins): 50 of the 66 tests fail.
+As a check that the tests really guard the ordering rule, replacing the `WHERE` condition above
+with `WHERE TRUE` (last write wins) causes 29 of the 73 tests to fail (every ordering and
+concurrency test whose final delivery isn't already the winning event).
 
 ## Known gaps
 
@@ -207,4 +214,6 @@ can explain each decision above.
 
 ## Time spent
 
-About 4 hours, including tests and this write-up. The gaps above are written down instead of built.
+About 4 hours total across design, prototyping, review, verification, and this write-up (the core
+service was committed in focused logical slices once the design settled, followed by review and
+mutation-test hardening). The gaps above are written down instead of built.
