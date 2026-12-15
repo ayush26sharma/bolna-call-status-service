@@ -93,8 +93,9 @@ async def unstorable_value(request: Request, exc: Exception) -> JSONResponse:
 
 
 async def database_unavailable(request: Request, exc: Exception) -> JSONResponse:
-    # Postgres is down or unreachable, including a pool timeout. Nothing was stored, so the
-    # provider must retry: 503, never a 2xx.
+    # Postgres is down or unreachable, including a pool timeout. The event may not have been
+    # stored (the connection can drop during the commit), so the provider must retry: 503, never
+    # a 2xx. If it was stored, the retry is a duplicate.
     log.error("database unavailable: %s", exc)
     return JSONResponse({"detail": "database unavailable, retry later"}, 503)
 

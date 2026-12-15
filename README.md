@@ -78,9 +78,8 @@ prefixes.
 
 Invalid payloads get 422 and are never stored. That includes a timestamp without a timezone, which
 can't be compared safely, one outside years 1 to 9999 in UTC, and values Postgres can't store, such
-as NaN or a NUL character.
-`metadata` is optional, and unknown top-level fields are ignored, so a provider adding a field
-doesn't break ingestion.
+as NaN or a NUL character. `metadata` is optional, and unknown top-level fields are ignored, so a
+provider adding a field doesn't break ingestion.
 
 ## How I handle duplicates
 
