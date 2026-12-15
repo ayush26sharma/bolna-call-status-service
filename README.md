@@ -128,8 +128,3 @@ authenticity the most important gap between this service and production.
 I used Claude (Anthropic) as a pair programmer. It helped me talk through the design, draft code,
 tests and this README, and probe edge cases. I reviewed every change, ran everything locally, and
 can explain each decision above.
-
-## Time spent
-
-About 4 hours total across design, prototyping, review, verification and this write-up. The gaps
-above are written down instead of built.
