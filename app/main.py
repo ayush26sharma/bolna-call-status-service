@@ -4,10 +4,12 @@ import os
 from contextlib import asynccontextmanager
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, FastAPI, Request
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from psycopg_pool import ConnectionPool
 
+from app import service
 from app.db import apply_schema, make_pool
+from app.models import Outcome, WebhookAck, WebhookEvent
 
 router = APIRouter()
 
@@ -17,6 +19,24 @@ def get_pool(request: Request) -> ConnectionPool:
 
 
 Pool = Annotated[ConnectionPool, Depends(get_pool)]
+
+
+@router.post(
+    "/webhooks/call-status",
+    responses={409: {"description": "event_id already received with a different payload"}},
+)
+def receive_call_status(event: WebhookEvent, pool: Pool) -> WebhookAck:
+    """Record one call-status event.
+
+    Safe to retry: a redelivery of the same event returns 200 and changes nothing, so the
+    provider stops retrying.
+    """
+    outcome = service.ingest(pool, event)
+    if outcome is Outcome.CONFLICT:
+        raise HTTPException(
+            409, "event_id was already received with a different payload; the first one is kept"
+        )
+    return WebhookAck(event_id=event.event_id, call_id=event.call_id, result=outcome)
 
 
 @router.get("/health")
