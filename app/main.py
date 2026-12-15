@@ -44,17 +44,8 @@ def receive_call_status(event: WebhookEvent, pool: Pool) -> WebhookAck:
     return WebhookAck(event_id=event.event_id, call_id=event.call_id, result=outcome)
 
 
-# {call_id:path} lets call IDs that contain "/" be read back. The /events route is declared
-# first, because the plain route would otherwise match ".../events" as part of the call ID.
-@router.get("/calls/{call_id:path}/events", responses={404: {"description": "Unknown call"}})
-def read_call_events(call_id: str, pool: Pool) -> list[CallEvent]:
-    """Every distinct event received for the call, in the order they happened."""
-    events = service.get_events(pool, call_id)
-    if not events:
-        raise HTTPException(404, "call not found")
-    return events
-
-
+# {call_id:path} lets call IDs that contain "/" be read back. State and event history live
+# under separate prefixes so a call_id ending in "/events" never collides with history reads.
 @router.get("/calls/{call_id:path}", responses={404: {"description": "Unknown call"}})
 def read_call(call_id: str, pool: Pool) -> CallState:
     """The call's current state."""
@@ -62,6 +53,15 @@ def read_call(call_id: str, pool: Pool) -> CallState:
     if call is None:
         raise HTTPException(404, "call not found")
     return call
+
+
+@router.get("/call-events/{call_id:path}", responses={404: {"description": "Unknown call"}})
+def read_call_events(call_id: str, pool: Pool) -> list[CallEvent]:
+    """Every distinct event received for the call, in the order they happened."""
+    events = service.get_events(pool, call_id)
+    if not events:
+        raise HTTPException(404, "call not found")
+    return events
 
 
 @router.get("/health")
@@ -101,9 +101,9 @@ def create_app(database_url: str | None = None) -> FastAPI:
             raise RuntimeError("DATABASE_URL is not set")
         pool = make_pool(url)
         pool.open(wait=True, timeout=30)
-        apply_schema(pool)
-        app.state.pool = pool
         try:
+            apply_schema(pool)
+            app.state.pool = pool
             yield
         finally:
             pool.close()

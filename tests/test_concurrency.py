@@ -10,8 +10,13 @@ import threading
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
+import psycopg
+import pytest
 from fastapi.testclient import TestClient
+from psycopg.conninfo import make_conninfo
 
+import app.main
+from app.db import make_pool
 from app.main import create_app
 from app.models import Outcome, WebhookEvent
 from app.service import ingest
@@ -92,3 +97,25 @@ def test_failed_state_update_stores_nothing_and_the_retry_succeeds(scoped_url, d
         db.execute("ALTER TABLE calls DROP CONSTRAINT reject_completed")
         assert client.post("/webhooks/call-status", json=event).json()["result"] == "applied"
         assert client.get("/calls/call_1").json()["status"] == "completed"
+
+
+def test_failed_schema_setup_closes_opened_pool(scoped_url, monkeypatch):
+    opened_pools = []
+
+    def tracking_make_pool(url: str):
+        p = make_pool(url)
+        opened_pools.append(p)
+        return p
+
+    monkeypatch.setattr(app.main, "make_pool", tracking_make_pool)
+    read_only_url = make_conninfo(
+        scoped_url,
+        options=f"{psycopg.conninfo.conninfo_to_dict(scoped_url)['options']} -c default_transaction_read_only=on",
+    )
+
+    with pytest.raises(psycopg.errors.ReadOnlySqlTransaction):
+        with TestClient(create_app(read_only_url)):
+            pass
+
+    assert len(opened_pools) == 1
+    assert opened_pools[0].closed is True

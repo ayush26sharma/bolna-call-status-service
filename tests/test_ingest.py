@@ -31,6 +31,12 @@ def current(client, call_id="call_1"):
     return response.json()
 
 
+def history_of(client, call_id="call_1"):
+    response = client.get(f"/call-events/{call_id}")
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
 def stored_events(db):
     return db.execute("SELECT count(*) FROM call_events").fetchone()[0]
 
@@ -83,7 +89,7 @@ def test_late_in_progress_does_not_overwrite_completed(client):
     assert send(client, event("evt_c", "completed", "2024-01-15T10:31:00Z"))["result"] == "applied"
     assert send(client, event("evt_p", "in-progress", "2024-01-15T10:30:10Z"))["result"] == "stale"
     assert current(client)["status"] == "completed"
-    history = client.get("/calls/call_1/events").json()
+    history = history_of(client, "call_1")
     assert [e["event_id"] for e in history] == ["evt_p", "evt_c"]  # kept, in the order they happened
 
 
@@ -149,13 +155,24 @@ def test_statuses_sharing_one_timestamp_end_completed(client):
 
 def test_unknown_call_returns_404(client):
     assert client.get("/calls/nope").status_code == 404
-    assert client.get("/calls/nope/events").status_code == 404
+    assert client.get("/call-events/nope").status_code == 404
 
 
 def test_call_ids_containing_a_slash_can_be_read(client):
     send(client, event("evt_1", "ringing", "2024-01-15T10:30:05Z", call_id="team/42"))
     assert current(client, "team/42")["status"] == "ringing"
-    assert len(client.get("/calls/team/42/events").json()) == 1
+    assert len(history_of(client, "team/42")) == 1
+
+
+def test_call_id_ending_in_events_is_read_as_a_call_not_event_history(client):
+    send(client, event("evt_1", "completed", "2024-01-15T10:31:00Z", call_id="call_1"))
+    send(client, event("evt_2", "ringing", "2024-01-15T10:30:05Z", call_id="call_1/events"))
+
+    state = current(client, "call_1/events")
+    assert state["call_id"] == "call_1/events"
+    assert state["status"] == "ringing"
+    assert [e["event_id"] for e in history_of(client, "call_1")] == ["evt_1"]
+    assert [e["event_id"] for e in history_of(client, "call_1/events")] == ["evt_2"]
 
 
 def test_timestamps_are_returned_in_utc(client):
