@@ -2,9 +2,17 @@
 
 from datetime import datetime
 from enum import StrEnum
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import AwareDatetime, BaseModel, Field, JsonValue
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    StringConstraints,
+    field_validator,
+)
 
 Status = Literal["initiated", "ringing", "in-progress", "completed", "failed"]
 
@@ -19,15 +27,29 @@ STATUS_RANK: dict[str, int] = {
 }
 FINAL_RANK = 4
 
+# 1-255 characters (the same limit as the table's CHECK) and no NUL, which Postgres text can't
+# hold. No character-set rule: provider IDs can contain characters such as + / = @.
+Identifier = Annotated[str, StringConstraints(min_length=1, max_length=255, pattern=r"^[^\x00]+$")]
+
 
 class WebhookEvent(BaseModel):
     """One call-status webhook, as the provider sends it."""
 
-    event_id: str = Field(min_length=1)
-    call_id: str = Field(min_length=1)
+    # Unknown top-level fields are ignored (pydantic's default), so a provider adding a field
+    # doesn't break ingestion. NaN and Infinity are rejected anywhere in the payload: they are
+    # not valid JSON and Postgres can't store them.
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    event_id: Identifier
+    call_id: Identifier
     status: Status
     timestamp: AwareDatetime  # without a timezone, two timestamps can't be compared safely
     metadata: dict[str, JsonValue] = Field(default_factory=dict)
+
+    @field_validator("metadata", mode="before")
+    @classmethod
+    def null_metadata_is_empty(cls, value: object) -> object:
+        return {} if value is None else value
 
 
 class Outcome(StrEnum):

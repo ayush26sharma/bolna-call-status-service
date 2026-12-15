@@ -1,16 +1,21 @@
 """HTTP layer: routes, status codes and application setup."""
 
+import logging
 import os
 from contextlib import asynccontextmanager
 from typing import Annotated
 
+import psycopg
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from psycopg_pool import ConnectionPool
 
 from app import service
 from app.db import apply_schema, make_pool
 from app.models import CallEvent, CallState, Outcome, WebhookAck, WebhookEvent
 
+log = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -67,6 +72,27 @@ def health(pool: Pool) -> dict[str, str]:
     return {"status": "ok"}
 
 
+async def invalid_request(request: Request, exc: Exception) -> JSONResponse:
+    # FastAPI's default 422 echoes the rejected input back. That fails for NaN, which JSON can't
+    # represent, so report only where and why the payload is invalid.
+    assert isinstance(exc, RequestValidationError)
+    errors = [{"loc": list(e["loc"]), "msg": e["msg"], "type": e["type"]} for e in exc.errors()]
+    return JSONResponse({"detail": errors}, 422)
+
+
+async def unstorable_value(request: Request, exc: Exception) -> JSONResponse:
+    # Valid JSON that Postgres can't store, e.g. a NUL character inside metadata. Retrying
+    # can't help, so this is the client's error (422), not ours (5xx).
+    return JSONResponse({"detail": "the event contains a value that cannot be stored"}, 422)
+
+
+async def database_unavailable(request: Request, exc: Exception) -> JSONResponse:
+    # Postgres is down or unreachable, including a pool timeout. Nothing was stored, so the
+    # provider must retry: 503, never a 2xx.
+    log.error("database unavailable: %s", exc)
+    return JSONResponse({"detail": "database unavailable, retry later"}, 503)
+
+
 def create_app(database_url: str | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -84,6 +110,9 @@ def create_app(database_url: str | None = None) -> FastAPI:
 
     app = FastAPI(title="Call status service", lifespan=lifespan)
     app.include_router(router)
+    app.add_exception_handler(RequestValidationError, invalid_request)
+    app.add_exception_handler(psycopg.DataError, unstorable_value)
+    app.add_exception_handler(psycopg.OperationalError, database_unavailable)
     return app
 
 

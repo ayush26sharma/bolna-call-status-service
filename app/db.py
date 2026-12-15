@@ -19,6 +19,10 @@ def make_pool(database_url: str) -> ConnectionPool:
         timeout=5,
         # Test each connection before handing it out, so a Postgres restart doesn't fail requests.
         check=ConnectionPool.check_connection,
+        # Stop a failing reconnect loop after 5 s instead of the default 5 min. Its exponential
+        # backoff could otherwise make the pool wait long after Postgres is back, while new
+        # requests trigger a fresh connection attempt straight away.
+        reconnect_timeout=5,
         kwargs={"connect_timeout": 5},
         open=False,
     )
