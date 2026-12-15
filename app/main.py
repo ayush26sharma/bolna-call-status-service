@@ -7,7 +7,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, FastAPI, Request
 from psycopg_pool import ConnectionPool
 
-from app.db import make_pool
+from app.db import apply_schema, make_pool
 
 router = APIRouter()
 
@@ -35,6 +35,7 @@ def create_app(database_url: str | None = None) -> FastAPI:
             raise RuntimeError("DATABASE_URL is not set")
         pool = make_pool(url)
         pool.open(wait=True, timeout=30)
+        apply_schema(pool)
         app.state.pool = pool
         try:
             yield

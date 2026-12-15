@@ -1,6 +1,13 @@
-"""Database connection pool."""
+"""Database connection pool and schema setup."""
+
+from pathlib import Path
 
 from psycopg_pool import ConnectionPool
+
+SCHEMA = (Path(__file__).parent / "schema.sql").read_text()
+
+# Any fixed number works: every process that creates the schema takes the same lock.
+SCHEMA_LOCK = 7301142
 
 
 def make_pool(database_url: str) -> ConnectionPool:
@@ -15,3 +22,14 @@ def make_pool(database_url: str) -> ConnectionPool:
         kwargs={"connect_timeout": 5},
         open=False,
     )
+
+
+def apply_schema(pool: ConnectionPool) -> None:
+    """Create the tables if they don't exist yet.
+
+    The advisory lock stops two app instances that start together from running the DDL at the
+    same time. It is released when the transaction commits.
+    """
+    with pool.connection() as conn:
+        conn.execute("SELECT pg_advisory_xact_lock(%s)", (SCHEMA_LOCK,))
+        conn.execute(SCHEMA)
