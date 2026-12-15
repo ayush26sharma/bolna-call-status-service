@@ -66,15 +66,24 @@ def test_equivalent_redelivery_is_a_duplicate(client, db, retry):
     assert stored_events(db) == 1
 
 
+def test_redelivery_with_different_metadata_is_a_duplicate_and_the_first_kept(client, db):
+    # Metadata doesn't decide the state and may change between deliveries (a retry counter, say).
+    # Rejecting the retry would only make the provider send it again.
+    first = event("evt_1", "ringing", "2024-01-15T10:30:05Z", metadata={"attempt": 1})
+    send(client, first)
+    assert send(client, {**first, "metadata": {"attempt": 2}})["result"] == "duplicate"
+    assert stored_events(db) == 1
+    assert history_of(client)[0]["metadata"] == {"attempt": 1}
+
+
 @pytest.mark.parametrize(
     "different_field",
     [
         pytest.param({"status": "completed"}, id="different status"),
         pytest.param({"timestamp": "2024-01-15T10:31:00Z"}, id="different timestamp"),
-        pytest.param({"metadata": {"attempt": 2}}, id="different metadata"),
     ],
 )
-def test_event_id_reused_with_a_different_payload_is_rejected_and_the_first_kept(
+def test_event_id_reused_for_a_different_fact_is_rejected_and_the_first_kept(
     client, db, different_field
 ):
     first = event("evt_1", "ringing", "2024-01-15T10:30:05Z", metadata={"attempt": 1})

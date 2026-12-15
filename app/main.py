@@ -28,7 +28,9 @@ Pool = Annotated[ConnectionPool, Depends(get_pool)]
 
 @router.post(
     "/webhooks/call-status",
-    responses={409: {"description": "event_id already received with a different payload"}},
+    responses={
+        409: {"description": "event_id already received for a different call, status or time"}
+    },
 )
 def receive_call_status(event: WebhookEvent, pool: Pool) -> WebhookAck:
     """Record one call-status event.
@@ -39,7 +41,9 @@ def receive_call_status(event: WebhookEvent, pool: Pool) -> WebhookAck:
     outcome = service.ingest(pool, event)
     if outcome is Outcome.CONFLICT:
         raise HTTPException(
-            409, "event_id was already received with a different payload; the first one is kept"
+            409,
+            "event_id was already received for a different call, status or time; "
+            "the first one is kept",
         )
     return WebhookAck(event_id=event.event_id, call_id=event.call_id, result=outcome)
 

@@ -55,8 +55,8 @@ class WebhookEvent(BaseModel):
 class Outcome(StrEnum):
     APPLIED = "applied"  # stored, and now the call's current state
     STALE = "stale"  # stored, but the call was already further along; the state is unchanged
-    DUPLICATE = "duplicate"  # this event_id was already stored with the same payload
-    CONFLICT = "conflict"  # this event_id was already stored with a different payload
+    DUPLICATE = "duplicate"  # this event_id was already stored: same call, status and time
+    CONFLICT = "conflict"  # this event_id was already stored for a different call, status or time
 
 
 class WebhookAck(BaseModel):

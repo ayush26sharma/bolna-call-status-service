@@ -25,14 +25,15 @@ INSERT_EVENT = """
     RETURNING event_id
 """
 
-# A redelivery is a duplicate only if it says the same thing as the stored event. Comparing as
-# timestamptz and jsonb means the same instant written in another UTC offset, or the same
-# metadata with its keys in another order, still matches.
-SAME_PAYLOAD = """
+# A redelivery is a duplicate if it reports the same fact as the stored event: the same call,
+# status and time. Comparing as timestamptz means the same instant written in another UTC offset
+# still matches. Metadata is compared separately: it doesn't decide the state and may differ
+# between deliveries (a retry counter, say), so a difference there is only logged.
+SAME_EVENT = """
     SELECT call_id = %(call_id)s
        AND status = %(status)s
-       AND occurred_at = %(occurred_at)s
-       AND metadata = %(metadata)s
+       AND occurred_at = %(occurred_at)s,
+           metadata = %(metadata)s
     FROM call_events
     WHERE event_id = %(event_id)s
 """
@@ -97,14 +98,20 @@ def ingest(pool: ConnectionPool, event: WebhookEvent) -> Outcome:
         if conn.execute(INSERT_EVENT, params).fetchone() is None:
             # Look the stored event up by event_id, not by the incoming call_id: a reused
             # event_id may belong to a different call.
-            (same,) = conn.execute(SAME_PAYLOAD, params).fetchone()
-            if same:
-                return Outcome.DUPLICATE
-            log.warning(
-                "event_id %r was redelivered with a different payload; keeping the first one",
-                event.event_id,
-            )
-            return Outcome.CONFLICT
+            same_fact, same_metadata = conn.execute(SAME_EVENT, params).fetchone()
+            if not same_fact:
+                log.warning(
+                    "event_id %r was reused for a different call, status or time; "
+                    "keeping the first",
+                    event.event_id,
+                )
+                return Outcome.CONFLICT
+            if not same_metadata:
+                log.warning(
+                    "event_id %r was redelivered with different metadata; keeping the first",
+                    event.event_id,
+                )
+            return Outcome.DUPLICATE
         applied = conn.execute(UPSERT_CALL, params).fetchone() is not None
     return Outcome.APPLIED if applied else Outcome.STALE
 
