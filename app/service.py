@@ -62,13 +62,16 @@ UPSERT_CALL = """
     RETURNING call_id
 """
 
+# The foreign key guarantees the winning event exists, so the join always finds it.
 SELECT_CALL = """
-    SELECT call_id, status, status_rank, status_at, status_event_id, updated_at,
+    SELECT c.call_id, c.status, c.status_rank, c.status_at, c.status_event_id, c.updated_at,
+           winner.metadata,
            EXISTS (SELECT 1 FROM call_events e WHERE e.call_id = c.call_id AND e.status = 'completed')
        AND EXISTS (SELECT 1 FROM call_events e WHERE e.call_id = c.call_id AND e.status = 'failed')
            AS terminal_conflict
     FROM calls c
-    WHERE call_id = %s
+    JOIN call_events winner ON winner.event_id = c.status_event_id
+    WHERE c.call_id = %s
 """
 
 SELECT_EVENTS = """
@@ -126,6 +129,7 @@ def get_call(pool: ConnectionPool, call_id: str) -> CallState | None:
         status=row["status"],
         status_at=row["status_at"].astimezone(UTC),
         status_event_id=row["status_event_id"],
+        metadata=row["metadata"],
         is_terminal=row["status_rank"] == FINAL_RANK,
         terminal_conflict=row["terminal_conflict"],
         updated_at=row["updated_at"].astimezone(UTC),

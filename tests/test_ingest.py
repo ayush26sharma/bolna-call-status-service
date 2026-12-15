@@ -189,6 +189,14 @@ def test_statuses_sharing_one_timestamp_end_completed(client):
 # Reading
 
 
+def test_state_carries_the_metadata_of_the_event_that_set_it(client):
+    send(client, event("evt_c", "completed", "2024-01-15T10:31:00Z", metadata={"duration_s": 42}))
+    send(client, event("evt_p", "in-progress", "2024-01-15T10:30:10Z", metadata={"leg": "a"}))
+    state = current(client)
+    assert state["status_event_id"] == "evt_c"
+    assert state["metadata"] == {"duration_s": 42}
+
+
 def test_unknown_call_returns_404(client):
     assert client.get("/calls/nope").status_code == 404
     assert client.get("/call-events/nope").status_code == 404

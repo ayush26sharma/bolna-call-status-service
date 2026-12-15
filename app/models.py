@@ -70,6 +70,7 @@ class CallState(BaseModel):
     status: Status
     status_at: datetime  # the provider's timestamp of the event that set the status
     status_event_id: str
+    metadata: dict[str, JsonValue]  # the metadata of that same event
     is_terminal: bool
     # True when the call has both a completed and a failed event. The state still follows the
     # ordering rule, but contradictory final events point at a provider problem worth a look.
