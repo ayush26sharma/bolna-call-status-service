@@ -1,6 +1,6 @@
 """Request and response models."""
 
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Annotated, Literal
 
@@ -45,6 +45,16 @@ class WebhookEvent(BaseModel):
     status: Status
     timestamp: AwareDatetime  # without a timezone, two timestamps can't be compared safely
     metadata: dict[str, JsonValue] = Field(default_factory=dict)
+
+    @field_validator("timestamp")
+    @classmethod
+    def readable_in_utc(cls, value: datetime) -> datetime:
+        # Postgres would store it, but Python can't read back a UTC time outside years 1-9999.
+        try:
+            value.astimezone(UTC)
+        except OverflowError:
+            raise ValueError("timestamp is out of range") from None
+        return value
 
     @field_validator("metadata", mode="before")
     @classmethod

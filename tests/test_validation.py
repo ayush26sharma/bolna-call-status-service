@@ -47,6 +47,9 @@ def stored_events(db):
         pytest.param({**VALID, "metadata": {"note": "a\u0000b"}}, id="NUL in metadata"),
         pytest.param({**VALID, "metadata": {"score": float("nan")}}, id="NaN in metadata"),
         pytest.param({**VALID, "metadata": {"x": [{"y": float("inf")}]}}, id="Infinity in nested metadata"),
+        pytest.param({**VALID, "metadata": {"x": "\ud800"}}, id="lone surrogate in metadata"),
+        pytest.param({**VALID, "timestamp": "9999-12-31T23:00:00-05:00"}, id="UTC time after year 9999"),
+        pytest.param({**VALID, "timestamp": "0001-01-01T00:30:00+01:00"}, id="UTC time before year 1"),
     ],
 )
 def test_invalid_payload_is_rejected_and_not_stored(client, db, body):

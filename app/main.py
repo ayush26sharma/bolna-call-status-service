@@ -85,9 +85,10 @@ async def invalid_request(request: Request, exc: Exception) -> JSONResponse:
 
 
 async def unstorable_value(request: Request, exc: Exception) -> JSONResponse:
-    # Valid JSON that Postgres can't store: a NUL character inside metadata. Retrying can't help,
-    # so this is the client's error (422). Only this error is mapped: any other data error would
-    # be our bug, and it stays a 500 so the provider keeps retrying until it is fixed.
+    # Valid JSON that Postgres can't store: a NUL character or an unpaired surrogate inside
+    # metadata. Retrying can't help, so this is the client's error (422). Only these two errors
+    # are mapped: any other data error would be our bug, and it stays a 500 so the provider keeps
+    # retrying until it is fixed.
     return JSONResponse({"detail": "the event contains a value that cannot be stored"}, 422)
 
 
@@ -117,6 +118,7 @@ def create_app(database_url: str | None = None) -> FastAPI:
     app.include_router(router)
     app.add_exception_handler(RequestValidationError, invalid_request)
     app.add_exception_handler(psycopg.errors.UntranslatableCharacter, unstorable_value)
+    app.add_exception_handler(psycopg.errors.InvalidTextRepresentation, unstorable_value)
     app.add_exception_handler(psycopg.OperationalError, database_unavailable)
     return app
 
