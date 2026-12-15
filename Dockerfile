@@ -20,4 +20,5 @@ RUN pip install -r requirements-dev.txt
 COPY pyproject.toml .
 COPY tests ./tests
 USER app
-CMD ["pytest"]
+# The non-root user can't write a .pytest_cache into /srv, and it isn't needed here.
+CMD ["pytest", "-p", "no:cacheprovider"]
