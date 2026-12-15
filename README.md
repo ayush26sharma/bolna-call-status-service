@@ -1,5 +1,7 @@
 # Call status service
 
+[![tests](https://github.com/ayush26sharma/bolna-call-status-service/actions/workflows/tests.yml/badge.svg)](https://github.com/ayush26sharma/bolna-call-status-service/actions/workflows/tests.yml)
+
 Telephony providers send call-status webhooks that can arrive **duplicated** and **out of order**.
 This service stores them and answers one question correctly: what state is this call in?
 
@@ -24,7 +26,8 @@ docker compose run --rm tests
 They cover redeliveries (including concurrent copies), all 24 arrival orders of a call's four events,
 clock skew, `completed` vs `failed`, 120 shuffled deliveries released at once from 16 threads, a
 failure mid-transaction, the database being unavailable, and every validation rule. Replacing the
-ordering `WHERE` (see below) with `WHERE TRUE` makes 30 of them fail, so they really guard the rule.
+ordering `WHERE` (see below) with `WHERE TRUE` makes 30 of them fail, so they really guard the rule. GitHub Actions runs the same command, then
+starts the service and checks `/health`, on every push to `main` and every pull request.
 
 To run them on your machine instead (Python 3.12), against the compose Postgres on `127.0.0.1:5433`:
 
