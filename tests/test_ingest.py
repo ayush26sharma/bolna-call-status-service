@@ -66,11 +66,23 @@ def test_equivalent_redelivery_is_a_duplicate(client, db, retry):
     assert stored_events(db) == 1
 
 
-def test_event_id_reused_with_a_different_payload_is_rejected_and_the_first_kept(client, db):
-    send(client, event("evt_1", "ringing", "2024-01-15T10:30:05Z"))
-    send(client, event("evt_1", "completed", "2024-01-15T10:31:00Z"), expected_status=409)
+@pytest.mark.parametrize(
+    "different_field",
+    [
+        pytest.param({"status": "completed"}, id="different status"),
+        pytest.param({"timestamp": "2024-01-15T10:31:00Z"}, id="different timestamp"),
+        pytest.param({"metadata": {"attempt": 2}}, id="different metadata"),
+    ],
+)
+def test_event_id_reused_with_a_different_payload_is_rejected_and_the_first_kept(
+    client, db, different_field
+):
+    first = event("evt_1", "ringing", "2024-01-15T10:30:05Z", metadata={"attempt": 1})
+    send(client, first)
+    send(client, {**first, **different_field}, expected_status=409)
     assert current(client)["status"] == "ringing"
     assert stored_events(db) == 1
+    assert history_of(client)[0]["metadata"] == {"attempt": 1}
 
 
 def test_event_id_reused_for_another_call_is_rejected(client):
@@ -125,13 +137,28 @@ def test_a_late_lower_status_never_regresses_the_call(client, first, late):
 
 @pytest.mark.parametrize("completed_first", [True, False])
 def test_completed_vs_failed_the_later_timestamp_wins_in_either_order(client, completed_first):
-    completed = event("evt_c", "completed", "2024-01-15T10:31:00Z")
-    failed = event("evt_f", "failed", "2024-01-15T10:31:30Z")
+    # Give the earlier event the larger event_id ("evt_z" > "evt_a"), so the timestamp must win
+    # rather than the event_id tie-breaker agreeing by coincidence.
+    completed = event("evt_z", "completed", "2024-01-15T10:31:00Z")
+    failed = event("evt_a", "failed", "2024-01-15T10:31:30Z")
     for payload in [completed, failed] if completed_first else [failed, completed]:
         send(client, payload)
     state = current(client)
     assert state["status"] == "failed"
+    assert state["status_event_id"] == "evt_a"
     assert state["terminal_conflict"] is True
+
+
+@pytest.mark.parametrize("later_first", [True, False])
+def test_same_status_keeps_the_later_timestamp_in_either_order(client, later_first):
+    earlier = event("evt_z", "in-progress", "2024-01-15T10:30:10Z")
+    later = event("evt_a", "in-progress", "2024-01-15T10:30:25Z")
+    for payload in [later, earlier] if later_first else [earlier, later]:
+        send(client, payload)
+    state = current(client)
+    assert state["status"] == "in-progress"
+    assert state["status_at"] == "2024-01-15T10:30:25Z"
+    assert state["status_event_id"] == "evt_a"
 
 
 @pytest.mark.parametrize("completed_first", [True, False])

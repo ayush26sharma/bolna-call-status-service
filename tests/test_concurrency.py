@@ -14,6 +14,7 @@ import psycopg
 import pytest
 from fastapi.testclient import TestClient
 from psycopg.conninfo import make_conninfo
+from psycopg_pool import ConnectionPool
 
 import app.main
 from app.db import make_pool
@@ -119,3 +120,27 @@ def test_failed_schema_setup_closes_opened_pool(scoped_url, monkeypatch):
 
     assert len(opened_pools) == 1
     assert opened_pools[0].closed is True
+
+
+def test_database_unavailable_returns_503_and_retry_succeeds(scoped_url):
+    event = {
+        "event_id": "evt_1",
+        "call_id": "call_1",
+        "status": "completed",
+        "timestamp": "2024-01-15T10:31:00Z",
+    }
+    with TestClient(create_app(scoped_url), raise_server_exceptions=False) as client:
+        saturated = ConnectionPool(scoped_url, min_size=1, max_size=1, timeout=0.1, open=True)
+        original_pool = client.app.state.pool
+        client.app.state.pool = saturated
+        try:
+            with saturated.connection():
+                assert client.post("/webhooks/call-status", json=event).status_code == 503
+                assert client.get("/health").status_code == 503
+
+            assert client.post("/webhooks/call-status", json=event).json()["result"] == "applied"
+            assert client.get("/health").status_code == 200
+            assert client.get("/calls/call_1").json()["status"] == "completed"
+        finally:
+            client.app.state.pool = original_pool
+            saturated.close()
