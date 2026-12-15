@@ -22,7 +22,7 @@ the data.
 docker compose run --rm tests
 ```
 
-74 tests run against a real Postgres, each in its own schema, so they can run while the API is up.
+77 tests run against a real Postgres, each in its own schema, so they can run while the API is up.
 They cover redeliveries (including concurrent copies), all 24 arrival orders of a call's four events,
 clock skew, `completed` vs `failed`, 120 shuffled deliveries released at once from 16 threads, a
 failure mid-transaction, an exhausted connection pool, and every validation rule. Replacing the
@@ -77,7 +77,8 @@ returned in UTC. Call IDs may contain `/`, which is why state and history live u
 prefixes.
 
 Invalid payloads get 422 and are never stored. That includes a timestamp without a timezone, which
-can't be compared safely, and values Postgres can't store, such as NaN or a NUL character.
+can't be compared safely, one outside years 1 to 9999 in UTC, and values Postgres can't store, such
+as NaN or a NUL character.
 `metadata` is optional, and unknown top-level fields are ignored, so a provider adding a field
 doesn't break ingestion.
 
@@ -138,7 +139,8 @@ WHERE (EXCLUDED.status_rank, EXCLUDED.status_at, EXCLUDED.status_event_id COLLAT
 `ON CONFLICT` locks the call's row, and Postgres checks the `WHERE` against its latest committed
 version. Concurrent events for one call therefore can't overwrite each other, and two "first" events
 can't both insert it. Computing the state on every read from `call_events` would also be correct;
-the `calls` row makes the state a primary-key lookup instead of a sort over the call's events.
+the `calls` row makes the state a primary-key lookup instead of a sort over the call's events
+(only `terminal_conflict` still checks them).
 
 **Storing the event and updating the call happen in one transaction**, and the response is sent
 only after it commits. If the update failed after the event had been stored on its own, the
@@ -146,9 +148,10 @@ provider's retry would look like a duplicate and the call would never be updated
 
 Status codes tell the provider what to do. A 2xx means the event is stored, now or earlier, so it can
 stop. A 409 or 422 means this delivery can never be stored as sent, so a retry can't help. A 503
-means nothing was stored and it should retry, as it should after any unexpected 500; duplicate
-handling makes retries safe. This assumes the provider treats 4xx as final. One that retries every
-non-2xx would resend a 409 or 422 until it gives up, and each attempt would show up in the logs.
+means the event may not have been stored (the connection can drop during the commit), so it should
+retry, as it should after any unexpected 500; duplicate handling makes retries safe. This assumes
+the provider treats 4xx as final. One that retries every non-2xx would resend a 409 or 422 until it
+gives up, and each attempt would show up in the logs.
 
 If Postgres is stopped, requests get a 503 after about 5 seconds instead of hanging. The pool checks
 connections before use and reconnects, so once Postgres accepts connections again, the next request
