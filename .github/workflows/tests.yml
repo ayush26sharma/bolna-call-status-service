@@ -15,9 +15,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # The same command the README gives: the suite in a container against the compose Postgres.
+      # Build first, so the test step's log holds only the test results.
+      - name: Build the images
+        run: docker compose --profile test build
+
+      # The README's command (the suite in a container against the compose Postgres), with every
+      # test listed by name instead of the quiet default.
       - name: Run the tests against Postgres
-        run: docker compose run --rm tests
+        run: docker compose run --rm tests pytest -p no:cacheprovider -o addopts= -v
 
       # The README's one-command start, checked end to end.
       - name: Start the service and check /health
